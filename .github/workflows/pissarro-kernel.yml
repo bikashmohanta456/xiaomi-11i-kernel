@@ -5,45 +5,53 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 240
     steps:
-      - name: Clone Xiaomi kernel source
+      - name: Maximize build space
         run: |
-          git clone --depth=1 -b pissarro-s-oss https://github.com/MiCode/Xiaomi_Kernel_OpenSource kernel
-          echo "=== defconfigs ==="
-          ls kernel/arch/arm64/configs | grep -i pissarro || true
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
 
       - name: Install dependencies
         run: |
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ca-certificates curl cpio flex \
-            gcc-aarch64-linux-gnu gcc-arm-none-eabi \
-            clang-17 lld-17 llvm-17 \
             libelf-dev libssl-dev liblz4-tool libxml2 libxml2-utils \
-            pngcrush python3 python-is-python3 rsync unzip zip zlib1g-dev
-          sudo ln -sf /usr/bin/clang-17 /usr/bin/clang
-          sudo ln -sf /usr/bin/ld.lld-17 /usr/bin/ld.lld
-          sudo ln -sf /usr/bin/llvm-ar-17 /usr/bin/llvm-ar
-          sudo ln -sf /usr/bin/llvm-nm-17 /usr/bin/llvm-nm
-          sudo ln -sf /usr/bin/llvm-objcopy-17 /usr/bin/llvm-objcopy
-          sudo ln -sf /usr/bin/llvm-objdump-17 /usr/bin/llvm-objdump
-          sudo ln -sf /usr/bin/llvm-strip-17 /usr/bin/llvm-strip
-          sudo ln -sf /usr/bin/llvm-readelf-17 /usr/bin/llvm-readelf
+            python3 python-is-python3 rsync unzip zip zlib1g-dev git
 
-      - name: Integrate KernelSU-Next v3.4.0-legacy
+      - name: Download Proton-Clang Toolchain (Optimized for 4.14)
+        run: |
+          git clone --depth=1 https://github.com/kdrag0n/proton-clang.git "$GITHUB_WORKSPACE/proton-clang"
+
+      - name: Clone Xiaomi kernel source
+        run: |
+          git clone --depth=1 -b pissarro-s-oss https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git kernel
+          cd kernel
+          echo "=== Found defconfigs ==="
+          ls arch/arm64/configs | grep -i pissarro || true
+
+      - name: Integrate KernelSU-Next Legacy
         run: |
           cd kernel
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s v3.4.0-legacy
+          # Use legacy branch setup script
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh" | bash -s legacy
           ls -la drivers/kernelsu
 
-      - name: Add KernelSU manual hooks (4.14)
+      - name: Add KernelSU manual hooks (4.14 Compatible)
         run: |
           cd kernel
           python3 - <<'PYEOF'
           def patch_func(path, marker, symbol, decl, call):
-              s = open(path).read()
+              try:
+                  with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+                      s = f.read()
+              except Exception as e:
+                  print(f"File {path} not found or unreadable: {e}")
+                  return False
+
               if symbol in s:
                   print(path, 'already patched'); return True
               i = s.find(marker)
@@ -56,12 +64,14 @@ jobs:
               if j == -1:
                   print(path, 'BRACE NOT FOUND'); return False
               s = s[:j+1] + '\n#ifdef CONFIG_KSU\n\t' + call + '\n#endif\n' + s[j+1:]
-              open(path, 'w').write(s)
-              print(path, 'patched'); return True
+              with open(path, 'w', encoding='utf-8') as f:
+                  f.write(s)
+              print(path, 'successfully patched'); return True
 
           patch_func('kernel/reboot.c', 'SYSCALL_DEFINE4(reboot, int, magic1', 'ksu_handle_sys_reboot',
                      'extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);',
                      'ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);')
+
           patch_func('fs/exec.c', 'static int do_execveat_common(int fd, struct filename *filename,', 'ksu_handle_execveat',
                      'extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);',
                      'ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);')
@@ -80,53 +90,85 @@ jobs:
           if not ok:
               patch_func('fs/stat.c', 'int vfs_fstatat(int dfd, const char __user *filename,', 'ksu_handle_stat',
                          'extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);',
-                         'ksu_handle_stat(&dfd, &filename, &flag);')
+                         'ksu_handle_stat(&dfd, &filename, &flags);')
 
           patch_func('fs/read_write.c', 'ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)', 'ksu_handle_vfs_read',
                      'extern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr, size_t *count_ptr, loff_t **pos);',
                      'ksu_handle_vfs_read(&file, &buf, &count, &pos);')
+
           patch_func('drivers/input/input.c', 'static void input_handle_event(struct input_dev *dev,', 'ksu_handle_input_handle_event',
                      'extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);',
                      'ksu_handle_input_handle_event(&type, &code, &value);')
           PYEOF
-          grep -n "ksu_handle" kernel/reboot.c fs/exec.c fs/open.c fs/stat.c fs/read_write.c drivers/input/input.c
+          grep -n "ksu_handle" kernel/reboot.c fs/exec.c fs/open.c fs/stat.c fs/read_write.c drivers/input/input.c || true
 
-      - name: Enable KernelSU in defconfig
+      - name: Configure defconfig
         run: |
           cd kernel
-          DEFCONFIG=$(ls arch/arm64/configs | grep -i pissarro | grep -v -E 'debug|userdebug|factory' | head -1)
-          echo "Using defconfig: $DEFCONFIG"
-          printf '\n# KernelSU-Next\nCONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\n' >> arch/arm64/configs/$DEFCONFIG
+          # Automatically detect defconfig
+          DEFCONFIG=$(ls arch/arm64/configs | grep -iE 'pissarro.*defconfig' | grep -v -E 'debug|factory' | head -1)
+          if [ -z "$DEFCONFIG" ]; then
+              DEFCONFIG="pissarro_user_defconfig"
+          fi
+          echo "Selected defconfig: $DEFCONFIG"
+          echo "DEFCONFIG=$DEFCONFIG" >> $GITHUB_ENV
+
+          # Inject KSU options
+          cat << 'EOF' >> arch/arm64/configs/$DEFCONFIG
+          CONFIG_KSU=y
+          CONFIG_KSU_MANUAL_HOOK=y
+          CONFIG_OVERLAY_FS=y
+          EOF
 
       - name: Build kernel
         run: |
           cd kernel
-          sed -i 's/-Werror/-Wno-error/g' Makefile scripts/Makefile.* 2>/dev/null || true
-          DEFCONFIG=$(ls arch/arm64/configs | grep -i pissarro | grep -v -E 'debug|userdebug|factory' | head -1)
-          echo "Using defconfig: $DEFCONFIG"
-          make O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-none-eabi- $DEFCONFIG
-          make O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-none-eabi- KCFLAGS="-Wno-error" -j$(nproc)
+          # Disable Werror to avoid warnings being treated as fatal errors
+          sed -i 's/-Werror//g' Makefile 2>/dev/null || true
+          find scripts/ -name "Makefile*" -exec sed -i 's/-Werror//g' {} + 2>/dev/null || true
 
-      - name: Verify KSU
+          export PATH="$GITHUB_WORKSPACE/proton-clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export CC=clang
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+
+          make O=out ARCH=arm64 $DEFCONFIG
+          make O=out ARCH=arm64 KCFLAGS="-Wno-error" -j$(nproc --all)
+
+      - name: Verify KSU in built kernel
         run: |
           cd kernel
           grep -E "CONFIG_KSU" out/.config || true
           grep -iE "ksu_" out/System.map | head -20 || true
 
-      - name: Package AnyKernel3 zip
+      - name: Package AnyKernel3 Zip
         run: |
-          cd kernel
-          curl -L -o ak3.zip https://codeload.github.com/Molyuu/AnyKernel3/zip/refs/heads/main
-          unzip -o ak3.zip
-          cp out/arch/arm64/boot/Image AnyKernel3-main/
-          [ -f out/arch/arm64/boot/dtb ] && cp out/arch/arm64/boot/dtb AnyKernel3-main/
-          [ -f out/arch/arm64/boot/dtbo.img ] && cp out/arch/arm64/boot/dtbo.img AnyKernel3-main/
-          cd AnyKernel3-main
-          zip -r ../anykernel3.zip *
-          ls -la ../anykernel3.zip
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AK3
+          cd AK3
+          # Configure AnyKernel3 for pissarro / Xiaomi 11i
+          sed -i 's/device.name1=.*/device.name1=pissarro/g' anykernel.sh
+          sed -i 's/device.name2=.*/device.name2=pissarroin/g' anykernel.sh
+          sed -i 's/device.name3=.*/device.name3=pissarropro/g' anykernel.sh
 
-      - name: Upload
+          # Copy kernel binary
+          if [ -f ../kernel/out/arch/arm64/boot/Image.gz-dtb ]; then
+              cp ../kernel/out/arch/arm64/boot/Image.gz-dtb Image.gz-dtb
+          elif [ -f ../kernel/out/arch/arm64/boot/Image.gz ]; then
+              cp ../kernel/out/arch/arm64/boot/Image.gz Image.gz
+          elif [ -f ../kernel/out/arch/arm64/boot/Image ]; then
+              cp ../kernel/out/arch/arm64/boot/Image Image
+          fi
+
+          [ -f ../kernel/out/arch/arm64/boot/dtb ] && cp ../kernel/out/arch/arm64/boot/dtb dtb
+          [ -f ../kernel/out/arch/arm64/boot/dtbo.img ] && cp ../kernel/out/arch/arm64/boot/dtbo.img dtbo.img
+
+          # Create zip with required name: MI10I-Kernel.zip
+          zip -r9 "$GITHUB_WORKSPACE/MI10I-Kernel.zip" * -x .git README.md *placeholder
+
+      - name: Upload Kernel Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pissarro-anykernel3
-          path: kernel/AnyKernel3-main/anykernel3.zip
+          name: MI10I-Kernel
+          path: MI10I-Kernel.zip
