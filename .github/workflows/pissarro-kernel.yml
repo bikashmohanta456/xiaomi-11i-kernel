@@ -28,6 +28,7 @@ jobs:
           echo "CC set to: $CC"
           $CC --version | head -1
           aarch64-linux-gnu-as --version | head -1
+          aarch64-linux-gnu-ld.gold --version | head -1
 
       - name: Clone kernel source
         run: |
@@ -64,11 +65,15 @@ jobs:
           sed -i 's/^CONFIG_CC_STACKPROTECTOR_STRONG=y/# CONFIG_CC_STACKPROTECTOR_STRONG is not set/' $CFG
           sed -i 's/^CONFIG_CC_STACKPROTECTOR_REGULAR=y/# CONFIG_CC_STACKPROTECTOR_REGULAR is not set/' $CFG
           sed -i 's/^CONFIG_CC_STACKPROTECTOR=y/# CONFIG_CC_STACKPROTECTOR is not set/' $CFG
+          sed -i 's/^CONFIG_LTO_CLANG=y/# CONFIG_LTO_CLANG is not set/' $CFG
+          sed -i 's/^CONFIG_LTO=y/# CONFIG_LTO is not set/' $CFG
+          sed -i 's/^CONFIG_THINLTO=y/# CONFIG_THINLTO is not set/' $CFG
           grep -q '^CONFIG_CC_STACKPROTECTOR_NONE=y' $CFG || echo 'CONFIG_CC_STACKPROTECTOR_NONE=y' >> $CFG
+          grep -q '^CONFIG_LTO_NONE=y' $CFG || echo 'CONFIG_LTO_NONE=y' >> $CFG
           grep -q '^CONFIG_KSU=y' $CFG || echo 'CONFIG_KSU=y' >> $CFG
           grep -q '^CONFIG_KSU_MANUAL_HOOK=y' $CFG || echo 'CONFIG_KSU_MANUAL_HOOK=y' >> $CFG
           echo '--- defconfig tail ---'
-          tail -n 12 $CFG
+          tail -n 14 $CFG
 
       - name: Apply manual hooks
         run: |
@@ -151,13 +156,13 @@ jobs:
       - name: Configure kernel
         run: |
           cd kernel
-          make ARCH=arm64 O="$PWD/out" CC="$CC" CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- LD=aarch64-linux-gnu-ld pissarro_user_defconfig
-          grep -E 'CONFIG_KSU|CONFIG_CC_STACKPROTECTOR' out/.config
+          make ARCH=arm64 O="$PWD/out" CC="$CC" CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- pissarro_user_defconfig
+          grep -E 'CONFIG_KSU|CONFIG_CC_STACKPROTECTOR|CONFIG_LTO' out/.config
 
       - name: Build kernel
         run: |
           cd kernel
-          ARGS=(ARCH=arm64 O="$PWD/out" CC="$CC" CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- LD=aarch64-linux-gnu- AR=aarch64-linux-gnu-ar NM=aarch64-linux-gnu-nm OBJCOPY=aarch64-linux-gnu-objcopy OBJDUMP=aarch64-linux-gnu-objdump STRIP=aarch64-linux-gnu-strip KCFLAGS=-Wno-error)
+          ARGS=(ARCH=arm64 O="$PWD/out" CC="$CC" CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS=-Wno-error)
           if ! make "${ARGS[@]}" -j$(nproc) Image.gz-dtb; then
             echo "Image.gz-dtb failed, trying Image.gz"
             make "${ARGS[@]}" -j$(nproc) Image.gz
@@ -166,7 +171,7 @@ jobs:
       - name: Verify KernelSU
         run: |
           cd kernel
-          grep -E 'CONFIG_KSU|CONFIG_CC_STACKPROTECTOR' out/.config
+          grep -E 'CONFIG_KSU|CONFIG_LTO' out/.config
           grep -E 'ksu_' out/System.map | head -20 || true
 
       - name: Package AnyKernel3
