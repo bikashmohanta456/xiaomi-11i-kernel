@@ -19,10 +19,11 @@ jobs:
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ca-certificates curl cpio flex \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
             libelf-dev libssl-dev liblz4-tool libxml2 libxml2-utils \
             python3 python-is-python3 rsync unzip zip zlib1g-dev git
 
-      - name: Download Proton-Clang Toolchain (Optimized for 4.14)
+      - name: Download Proton-Clang Toolchain
         run: |
           git clone --depth=1 https://github.com/kdrag0n/proton-clang.git "$GITHUB_WORKSPACE/proton-clang"
 
@@ -36,7 +37,6 @@ jobs:
       - name: Integrate KernelSU-Next Legacy
         run: |
           cd kernel
-          # Use legacy branch setup script
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh" | bash -s legacy
           ls -la drivers/kernelsu
 
@@ -105,10 +105,13 @@ jobs:
       - name: Configure defconfig
         run: |
           cd kernel
-          # Automatically detect defconfig
-          DEFCONFIG=$(ls arch/arm64/configs | grep -iE 'pissarro.*defconfig' | grep -v -E 'debug|factory' | head -1)
-          if [ -z "$DEFCONFIG" ]; then
+          # Target standard user defconfig
+          if [ -f arch/arm64/configs/pissarro_user_defconfig ]; then
               DEFCONFIG="pissarro_user_defconfig"
+          elif [ -f arch/arm64/configs/pissarro_defconfig ]; then
+              DEFCONFIG="pissarro_defconfig"
+          else
+              DEFCONFIG=$(ls arch/arm64/configs | grep -iE 'pissarro.*defconfig' | grep -v -E 'debug|factory' | head -1)
           fi
           echo "Selected defconfig: $DEFCONFIG"
           echo "DEFCONFIG=$DEFCONFIG" >> $GITHUB_ENV
@@ -123,19 +126,35 @@ jobs:
       - name: Build kernel
         run: |
           cd kernel
-          # Disable Werror to avoid warnings being treated as fatal errors
+          # Disable -Werror
           sed -i 's/-Werror//g' Makefile 2>/dev/null || true
           find scripts/ -name "Makefile*" -exec sed -i 's/-Werror//g' {} + 2>/dev/null || true
 
           export PATH="$GITHUB_WORKSPACE/proton-clang/bin:$PATH"
-          export ARCH=arm64
-          export SUBARCH=arm64
-          export CC=clang
-          export CROSS_COMPILE=aarch64-linux-gnu-
-          export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
 
-          make O=out ARCH=arm64 $DEFCONFIG
-          make O=out ARCH=arm64 KCFLAGS="-Wno-error" -j$(nproc --all)
+          # Build arguments
+          MAKE_ARGS=(
+            ARCH=arm64
+            SUBARCH=arm64
+            O=out
+            CC=clang
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            KCFLAGS="-Wno-error"
+          )
+
+          # 1. Defconfig generate
+          make "${MAKE_ARGS[@]}" $DEFCONFIG
+
+          # 2. Kernel compilation
+          make "${MAKE_ARGS[@]}" -j$(nproc --all)
 
       - name: Verify KSU in built kernel
         run: |
@@ -147,7 +166,7 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AK3
           cd AK3
-          # Configure AnyKernel3 for pissarro / Xiaomi 11i
+          # Configure AnyKernel3 for pissarro (Xiaomi 11i)
           sed -i 's/device.name1=.*/device.name1=pissarro/g' anykernel.sh
           sed -i 's/device.name2=.*/device.name2=pissarroin/g' anykernel.sh
           sed -i 's/device.name3=.*/device.name3=pissarropro/g' anykernel.sh
@@ -164,7 +183,7 @@ jobs:
           [ -f ../kernel/out/arch/arm64/boot/dtb ] && cp ../kernel/out/arch/arm64/boot/dtb dtb
           [ -f ../kernel/out/arch/arm64/boot/dtbo.img ] && cp ../kernel/out/arch/arm64/boot/dtbo.img dtbo.img
 
-          # Create zip with required name: MI10I-Kernel.zip
+          # Zip as MI10I-Kernel.zip
           zip -r9 "$GITHUB_WORKSPACE/MI10I-Kernel.zip" * -x .git README.md *placeholder
 
       - name: Upload Kernel Artifact
