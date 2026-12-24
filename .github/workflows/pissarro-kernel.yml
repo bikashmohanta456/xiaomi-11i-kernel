@@ -1,4 +1,4 @@
-name: Build pissarro KernelSU-Nextt
+name: Build pissarro KernelSU-Next
 
 on:
   workflow_dispatch:
