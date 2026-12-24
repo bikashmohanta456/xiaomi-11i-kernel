@@ -1,193 +1,193 @@
-name: Build pissarro kernel KSU-Next
+name: Build pissarro KernelSU-Next
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ main ]
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     timeout-minutes: 240
+
     steps:
-      - name: Maximize build space
-        run: |
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /usr/local/lib/android
-          sudo rm -rf /opt/ghc
+      - name: Checkout repo
+        uses: actions/checkout@v4
 
       - name: Install dependencies
         run: |
-          sudo apt-get update -y
-          sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ca-certificates curl cpio flex \
-            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
-            libelf-dev libssl-dev liblz4-tool libxml2 libxml2-utils \
-            python3 python-is-python3 rsync unzip zip zlib1g-dev git
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential bc bison flex libssl-dev libelf-dev python3 zip unzip git curl gcc-aarch64-linux-gnu
+          sudo apt-get install -y -qq clang-17 || sudo apt-get install -y -qq clang
+          if command -v clang-17 >/dev/null 2>&1; then echo "CC=clang-17" >> $GITHUB_ENV; else echo "CC=clang" >> $GITHUB_ENV; fi
+          $CC --version | head -1
 
-      - name: Download Proton-Clang Toolchain
+      - name: Clone kernel source
         run: |
-          git clone --depth=1 https://github.com/kdrag0n/proton-clang.git "$GITHUB_WORKSPACE/proton-clang"
+          git clone --depth 1 -b pissarro-s-oss https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git kernel
+          cd kernel && git log -1 --oneline
 
-      - name: Clone Xiaomi kernel source
+      - name: Clone KernelSU-Next v3.4.0-legacy
         run: |
-          git clone --depth=1 -b pissarro-s-oss https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git kernel
-          cd kernel
-          echo "=== Found defconfigs ==="
-          ls arch/arm64/configs | grep -i pissarro || true
+          git clone --single-branch -b v3.4.0-legacy https://github.com/KernelSU-Next/KernelSU-Next.git kernel/drivers/kernelsu
+          cd kernel/drivers/kernelsu && git rev-list --count HEAD && ls kernel | head
 
-      - name: Integrate KernelSU-Next Legacy
+      - name: Integrate KernelSU-Next
         run: |
           cd kernel
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh" | bash -s legacy
-          ls -la drivers/kernelsu
+          grep -q 'kernelsu/kernel/' drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/kernel/' >> drivers/Makefile
+          python3 - <<'PY'
+import pathlib
+p = pathlib.Path('drivers/Kconfig')
+s = p.read_text()
+if 'kernelsu/kernel/Kconfig' not in s:
+    lines = s.splitlines()
+    idx = max(i for i, l in enumerate(lines) if l.strip() == 'endmenu')
+    lines.insert(idx, 'source "drivers/kernelsu/kernel/Kconfig"')
+    p.write_text('\n'.join(lines) + '\n')
+    print('Kconfig sourced')
+else:
+    print('Kconfig already sourced')
+PY
 
-      - name: Add KernelSU manual hooks (4.14 Compatible)
+      - name: Patch defconfig
         run: |
           cd kernel
-          python3 - <<'PYEOF'
-          def patch_func(path, marker, symbol, decl, call):
-              try:
-                  with open(path, 'r', encoding='utf-8', errors='ignore') as f:
-                      s = f.read()
-              except Exception as e:
-                  print(f"File {path} not found or unreadable: {e}")
-                  return False
+          CFG=arch/arm64/configs/pissarro_user_defconfig
+          sed -i 's/^CONFIG_CC_STACKPROTECTOR_STRONG=y/# CONFIG_CC_STACKPROTECTOR_STRONG is not set/' $CFG
+          sed -i 's/^CONFIG_CC_STACKPROTECTOR_REGULAR=y/# CONFIG_CC_STACKPROTECTOR_REGULAR is not set/' $CFG
+          sed -i 's/^CONFIG_CC_STACKPROTECTOR=y/# CONFIG_CC_STACKPROTECTOR is not set/' $CFG
+          grep -q '^CONFIG_CC_STACKPROTECTOR_NONE=y' $CFG || echo 'CONFIG_CC_STACKPROTECTOR_NONE=y' >> $CFG
+          grep -q '^CONFIG_KSU=y' $CFG || echo 'CONFIG_KSU=y' >> $CFG
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y' $CFG || echo 'CONFIG_KSU_MANUAL_HOOK=y' >> $CFG
+          echo '--- defconfig tail ---'
+          tail -n 12 $CFG
 
-              if symbol in s:
-                  print(path, 'already patched'); return True
-              i = s.find(marker)
-              if i == -1:
-                  print(path, 'MARKER NOT FOUND:', marker); return False
-              line_start = s.rfind('\n', 0, i) + 1
-              s = s[:line_start] + '\n#ifdef CONFIG_KSU\n' + decl + '\n#endif\n' + s[line_start:]
-              i = s.find(marker)
-              j = s.find('{', i)
-              if j == -1:
-                  print(path, 'BRACE NOT FOUND'); return False
-              s = s[:j+1] + '\n#ifdef CONFIG_KSU\n\t' + call + '\n#endif\n' + s[j+1:]
-              with open(path, 'w', encoding='utf-8') as f:
-                  f.write(s)
-              print(path, 'successfully patched'); return True
-
-          patch_func('kernel/reboot.c', 'SYSCALL_DEFINE4(reboot, int, magic1', 'ksu_handle_sys_reboot',
-                     'extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);',
-                     'ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);')
-
-          patch_func('fs/exec.c', 'static int do_execveat_common(int fd, struct filename *filename,', 'ksu_handle_execveat',
-                     'extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);',
-                     'ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);')
-
-          ok = patch_func('fs/open.c', 'long do_faccessat(', 'ksu_handle_faccessat',
-                          'extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);',
-                          'ksu_handle_faccessat(&dfd, &filename, &mode, NULL);')
-          if not ok:
-              patch_func('fs/open.c', 'SYSCALL_DEFINE3(faccessat, int, dfd', 'ksu_handle_faccessat',
-                         'extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);',
-                         'ksu_handle_faccessat(&dfd, &filename, &mode, NULL);')
-
-          ok = patch_func('fs/stat.c', 'int vfs_statx(int dfd, const char __user *filename, int flags,', 'ksu_handle_stat',
-                          'extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);',
-                          'ksu_handle_stat(&dfd, &filename, &flags);')
-          if not ok:
-              patch_func('fs/stat.c', 'int vfs_fstatat(int dfd, const char __user *filename,', 'ksu_handle_stat',
-                         'extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);',
-                         'ksu_handle_stat(&dfd, &filename, &flags);')
-
-          patch_func('fs/read_write.c', 'ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)', 'ksu_handle_vfs_read',
-                     'extern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr, size_t *count_ptr, loff_t **pos);',
-                     'ksu_handle_vfs_read(&file, &buf, &count, &pos);')
-
-          patch_func('drivers/input/input.c', 'static void input_handle_event(struct input_dev *dev,', 'ksu_handle_input_handle_event',
-                     'extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);',
-                     'ksu_handle_input_handle_event(&type, &code, &value);')
-          PYEOF
-          grep -n "ksu_handle" kernel/reboot.c fs/exec.c fs/open.c fs/stat.c fs/read_write.c drivers/input/input.c || true
-
-      - name: Configure defconfig
+      - name: Apply manual hooks
         run: |
           cd kernel
-          # Target standard user defconfig
-          if [ -f arch/arm64/configs/pissarro_user_defconfig ]; then
-              DEFCONFIG="pissarro_user_defconfig"
-          elif [ -f arch/arm64/configs/pissarro_defconfig ]; then
-              DEFCONFIG="pissarro_defconfig"
-          else
-              DEFCONFIG=$(ls arch/arm64/configs | grep -iE 'pissarro.*defconfig' | grep -v -E 'debug|factory' | head -1)
-          fi
-          echo "Selected defconfig: $DEFCONFIG"
-          echo "DEFCONFIG=$DEFCONFIG" >> $GITHUB_ENV
+          python3 - <<'PY'
+import pathlib, re
 
-          # Inject KSU options
-          cat << 'EOF' >> arch/arm64/configs/$DEFCONFIG
-          CONFIG_KSU=y
-          CONFIG_KSU_MANUAL_HOOK=y
-          CONFIG_OVERLAY_FS=y
-          EOF
+ksu_root = pathlib.Path("drivers/kernelsu/kernel")
+src = "\n".join(p.read_text(errors="ignore") for p in ksu_root.rglob("*.[ch]"))
+
+def has(sym):
+    return re.search(r'\b' + sym + r'\s*\(', src) is not None
+
+def get_proto(sym):
+    m = re.search(r'\b' + sym + r'\s*\(([^;{)]*)\)', src)
+    return m.group(1).strip() if m else None
+
+def patch(path, regex, code, tag):
+    p = pathlib.Path(path)
+    s = p.read_text()
+    if tag in s:
+        print("skip", tag)
+        return
+    m = re.search(regex, s)
+    if not m:
+        print("!! anchor not found:", path, tag)
+        return
+    pos = m.end()
+    s = s[:pos] + "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n" + code + "\n#endif\n" + s[pos:]
+    p.write_text(s)
+    print("patched", path, tag)
+
+# fs/exec.c : ksud detection + sucompat (if present)
+code = "\textern int ksu_handle_execve_ksud(const char __user *, const char __user *const __user *);\n\tksu_handle_execve_ksud((const char __user *)filename->name, argv.ptr.native);"
+if has("ksu_handle_execveat_sucompat"):
+    proto = get_proto("ksu_handle_execveat_sucompat")
+    print("sucompat proto:", proto)
+    code += "\n\textern int ksu_handle_execveat_sucompat(" + proto + ");\n\tksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);"
+patch("fs/exec.c", r'static\s+int\s+do_execveat_common\s*\([^;{]*\)\s*\{', code, "ksu_handle_execve_ksud")
+
+# fs/open.c : faccessat (if present)
+if has("ksu_handle_faccessat"):
+    proto = get_proto("ksu_handle_faccessat")
+    print("faccessat proto:", proto)
+    code = "\textern int ksu_handle_faccessat(" + proto + ");\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);"
+    patch("fs/open.c", r'int\s+do_faccessat\s*\([^;{]*\)\s*\{', code, "ksu_handle_faccessat")
+
+# fs/read_write.c : init.rc read proxy
+code = "\t{\n\t\textern bool ksu_vfs_read_hook;\n\t\textern int ksu_handle_vfs_read(struct file **, char __user **, size_t *, loff_t **);\n\t\tif (unlikely(ksu_vfs_read_hook))\n\t\t\tksu_handle_vfs_read(&file, &buf, &count, &pos);\n\t}"
+patch("fs/read_write.c", r'ssize_t\s+vfs_read\s*\([^;{]*\)\s*\{', code, "ksu_handle_vfs_read")
+
+# fs/stat.c : init.rc size spoof
+code = "\t{\n\t\textern void ksu_handle_newfstat_ret(unsigned int *, struct stat __user **);\n\t\tksu_handle_newfstat_ret(&fd, &statbuf);\n\t}"
+patch("fs/stat.c", r'SYSCALL_DEFINE2\(newfstat,[^)]*\)\s*\{', code, "ksu_handle_newfstat_ret")
+
+# drivers/input/input.c : safe mode volume-down
+code = "\t{\n\t\textern bool ksu_input_hook;\n\t\textern int ksu_handle_input_handle_event(unsigned int *, unsigned int *, int *);\n\t\tif (unlikely(ksu_input_hook))\n\t\t\tksu_handle_input_handle_event(&type, &code, &value);\n\t}"
+patch("drivers/input/input.c", r'void\s+input_event\s*\([^;{]*\)\s*\{', code, "ksu_handle_input_handle_event")
+
+# kernel/reboot.c : supercall
+if has("ksu_handle_sys_reboot"):
+    proto = get_proto("ksu_handle_sys_reboot")
+    print("reboot proto:", proto)
+    arg = "&arg" if "**" in proto else "arg"
+    code = "\textern int ksu_handle_sys_reboot(" + proto + ");\n\tksu_handle_sys_reboot(magic1, magic2, cmd, " + arg + ");"
+    patch("kernel/reboot.c", r'SYSCALL_DEFINE4\(reboot,[^)]*\)\s*\{', code, "ksu_handle_sys_reboot")
+
+# kernel/sys.c : prctl supercall (newer KSU path)
+if has("ksu_handle_prctl"):
+    proto = get_proto("ksu_handle_prctl")
+    print("prctl proto:", proto)
+    code = "\textern int ksu_handle_prctl(" + proto + ");\n\tksu_handle_prctl(option, arg2, arg3, arg4, arg5);"
+    patch("kernel/sys.c", r'SYSCALL_DEFINE5\(prctl,[^)]*\)\s*\{', code, "ksu_handle_prctl")
+
+print("hooks done")
+PY
+
+      - name: Demote warnings
+        run: |
+          cd kernel
+          sed -i 's/-Werror/-Wno-error/g' Makefile 2>/dev/null || true
+          sed -i 's/-Werror/-Wno-error/g' scripts/Makefile.build 2>/dev/null || true
+          sed -i 's/-Werror/-Wno-error/g' scripts/Makefile.host 2>/dev/null || true
+          sed -i 's/-Werror/-Wno-error/g' scripts/Makefile.extrawarn 2>/dev/null || true
+          echo done
+
+      - name: Configure kernel
+        run: |
+          cd kernel
+          make ARCH=arm64 O=$PWD/out CC=$CC CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- pissarro_user_defconfig
+          grep -E 'CONFIG_KSU|CONFIG_CC_STACKPROTECTOR' out/.config
 
       - name: Build kernel
         run: |
           cd kernel
-          # Disable -Werror
-          sed -i 's/-Werror//g' Makefile 2>/dev/null || true
-          find scripts/ -name "Makefile*" -exec sed -i 's/-Werror//g' {} + 2>/dev/null || true
-
-          export PATH="$GITHUB_WORKSPACE/proton-clang/bin:$PATH"
-
-          # Build arguments
-          MAKE_ARGS=(
-            ARCH=arm64
-            SUBARCH=arm64
-            O=out
-            CC=clang
-            CLANG_TRIPLE=aarch64-linux-gnu-
-            CROSS_COMPILE=aarch64-linux-gnu-
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
-            LD=ld.lld
-            AR=llvm-ar
-            NM=llvm-nm
-            OBJCOPY=llvm-objcopy
-            OBJDUMP=llvm-objdump
-            STRIP=llvm-strip
-            KCFLAGS="-Wno-error"
-          )
-
-          # 1. Defconfig generate
-          make "${MAKE_ARGS[@]}" $DEFCONFIG
-
-          # 2. Kernel compilation
-          make "${MAKE_ARGS[@]}" -j$(nproc --all)
-
-      - name: Verify KSU in built kernel
-        run: |
-          cd kernel
-          grep -E "CONFIG_KSU" out/.config || true
-          grep -iE "ksu_" out/System.map | head -20 || true
-
-      - name: Package AnyKernel3 Zip
-        run: |
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AK3
-          cd AK3
-          # Configure AnyKernel3 for pissarro (Xiaomi 11i)
-          sed -i 's/device.name1=.*/device.name1=pissarro/g' anykernel.sh
-          sed -i 's/device.name2=.*/device.name2=pissarroin/g' anykernel.sh
-          sed -i 's/device.name3=.*/device.name3=pissarropro/g' anykernel.sh
-
-          # Copy kernel binary
-          if [ -f ../kernel/out/arch/arm64/boot/Image.gz-dtb ]; then
-              cp ../kernel/out/arch/arm64/boot/Image.gz-dtb Image.gz-dtb
-          elif [ -f ../kernel/out/arch/arm64/boot/Image.gz ]; then
-              cp ../kernel/out/arch/arm64/boot/Image.gz Image.gz
-          elif [ -f ../kernel/out/arch/arm64/boot/Image ]; then
-              cp ../kernel/out/arch/arm64/boot/Image Image
+          MAKEARGS="ARCH=arm64 O=$PWD/out CC=$CC CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS=-Wno-error"
+          if ! make $MAKEARGS -j$(nproc) Image.gz-dtb; then
+            echo "Image.gz-dtb failed, trying Image.gz"
+            make $MAKEARGS -j$(nproc) Image.gz
           fi
 
-          [ -f ../kernel/out/arch/arm64/boot/dtb ] && cp ../kernel/out/arch/arm64/boot/dtb dtb
-          [ -f ../kernel/out/arch/arm64/boot/dtbo.img ] && cp ../kernel/out/arch/arm64/boot/dtbo.img dtbo.img
+      - name: Verify KernelSU
+        run: |
+          cd kernel
+          grep -E 'CONFIG_KSU|CONFIG_CC_STACKPROTECTOR' out/.config
+          grep -E 'ksu_' out/System.map | head -20 || true
 
-          # Zip as MI10I-Kernel.zip
-          zip -r9 "$GITHUB_WORKSPACE/MI10I-Kernel.zip" * -x .git README.md *placeholder
+      - name: Package AnyKernel3
+        run: |
+          cd kernel
+          if [ -f out/arch/arm64/boot/Image.gz-dtb ]; then IMG=out/arch/arm64/boot/Image.gz-dtb; NAME=Image.gz-dtb
+          elif [ -f out/arch/arm64/boot/Image.gz ]; then IMG=out/arch/arm64/boot/Image.gz; NAME=Image.gz
+          else IMG=out/arch/arm64/boot/Image; NAME=Image; fi
+          echo "Using $IMG as $NAME"
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ../anykernel
+          cd ../anykernel
+          sed -i 's/^device.name1=.*/device.name1=pissarro/' anykernel.sh
+          sed -i 's/^device.name2=.*/device.name2=/' anykernel.sh
+          sed -i 's/^device.name3=.*/device.name3=/' anykernel.sh
+          sed -i 's/^device.name4=.*/device.name4=/' anykernel.sh
+          cp ../kernel/$IMG ./$NAME
+          zip -r9 ../pissarro-anykernel3.zip . -x ".git/*" "*.git*" "README*" >/dev/null
+          ls -lh ../pissarro-anykernel3.zip
 
-      - name: Upload Kernel Artifact
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MI10I-Kernel
-          path: MI10I-Kernel.zip
+          name: pissarro-kernelsu-next
+          path: pissarro-anykernel3.zip
