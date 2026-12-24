@@ -1,47 +1,42 @@
-name: Build pissarro kernel KSU-Next
+name: Build pissarro kernel KSU-Next (GCC)
 
 on:
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 300
     steps:
       - name: Clone Xiaomi kernel source
         run: |
+          set -euo pipefail
           git clone --depth=1 -b pissarro-s-oss https://github.com/MiCode/Xiaomi_Kernel_OpenSource kernel
-          echo "=== defconfigs ==="
-          ls kernel/arch/arm64/configs | grep -i pissarro || true
+          ls kernel/arch/arm64/configs | grep -i pissarro
 
-      - name: Install dependencies
+      - name: Install GCC toolchain
         run: |
+          set -euo pipefail
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ca-certificates curl cpio flex \
-            gcc-aarch64-linux-gnu gcc-arm-none-eabi binutils-aarch64-linux-gnu \
-            clang-17 lld-17 llvm-17 \
-            libelf-dev libssl-dev liblz4-tool libxml2 libxml2-utils \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            libelf-dev libssl-dev liblz4-tool lz4 libxml2 libxml2-utils \
             pngcrush python3 python-is-python3 rsync unzip zip zlib1g-dev
-          sudo ln -sf /usr/bin/clang-17 /usr/bin/clang
-          sudo ln -sf /usr/bin/ld.lld-17 /usr/bin/ld.lld
-          sudo ln -sf /usr/bin/llvm-ar-17 /usr/bin/llvm-ar
-          sudo ln -sf /usr/bin/llvm-nm-17 /usr/bin/llvm-nm
-          sudo ln -sf /usr/bin/llvm-objcopy-17 /usr/bin/llvm-objcopy
-          sudo ln -sf /usr/bin/llvm-objdump-17 /usr/bin/llvm-objdump
-          sudo ln -sf /usr/bin/llvm-strip-17 /usr/bin/llvm-strip
-          clang --version
           aarch64-linux-gnu-gcc --version
+          aarch64-linux-gnu-ld --version
 
       - name: Integrate KernelSU-Next
         run: |
+          set -euo pipefail
           cd kernel
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/v3.4.0-legacy/kernel/setup.sh" | bash -s v3.4.0-legacy
-          ls -la drivers/kernelsu | head
-          tail -n 5 drivers/Makefile
+          ls drivers/kernelsu
+          tail -n 3 drivers/Makefile
 
       - name: Patch manual hooks
         run: |
+          set -euo pipefail
           cd kernel
           python3 - <<'PY'
           import pathlib
@@ -49,12 +44,12 @@ jobs:
           def patch(path, anchor, insert, label):
               p = pathlib.Path(path)
               if not p.exists():
-                  print(f"SKIP missing file: {path} ({label})"); return
+                  print(f"SKIP missing: {path} ({label})"); return
               t = p.read_text()
-              if 'ksu_handle' in t and insert.strip().splitlines()[0] in t:
-                  print(f"already patched: {path} ({label})"); return
+              if insert.strip().splitlines()[0] in t:
+                  print(f"already: {path} ({label})"); return
               if anchor not in t:
-                  print(f"ANCHOR NOT FOUND: {path} ({label})"); return
+                  print(f"ANCHOR MISSING: {path} ({label})"); return
               p.write_text(t.replace(anchor, insert + anchor, 1))
               print(f"patched: {path} ({label})")
 
@@ -87,77 +82,86 @@ jobs:
                 'static void input_handle_event(struct input_dev *dev,\n\t\t\t       unsigned int type, unsigned int code, int value)\n{\n',
                 '\textern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);\n\tksu_handle_input_handle_event(&type, &code, &value);\n',
                 'input_handle_event')
-
-          print("--- hook verification ---")
           PY
-          grep -n "ksu_handle" kernel/reboot.c fs/exec.c fs/open.c fs/stat.c fs/read_write.c drivers/input/input.c || true
+          grep -c "ksu_handle" kernel/reboot.c fs/exec.c fs/open.c fs/stat.c fs/read_write.c drivers/input/input.c
 
       - name: Patch defconfig
         run: |
+          set -euo pipefail
           cd kernel
           CFG=arch/arm64/configs/pissarro_user_defconfig
           sed -i 's/^CONFIG_CC_STACKPROTECTOR_STRONG=y/# CONFIG_CC_STACKPROTECTOR_STRONG is not set/' $CFG
           sed -i 's/^CONFIG_CC_STACKPROTECTOR_REGULAR=y/# CONFIG_CC_STACKPROTECTOR_REGULAR is not set/' $CFG
-          sed -i 's/^CONFIG_LTO=y/# CONFIG_LTO is not set/' $CFG
           sed -i 's/^CONFIG_LTO_CLANG=y/# CONFIG_LTO_CLANG is not set/' $CFG
+          sed -i 's/^CONFIG_LTO=y/# CONFIG_LTO is not set/' $CFG
           sed -i 's/^CONFIG_THINLTO=y/# CONFIG_THINLTO is not set/' $CFG
           sed -i 's/^CONFIG_WERROR=y/# CONFIG_WERROR is not set/' $CFG
           printf '\n# KernelSU-Next\nCONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\n# CONFIG_KSU_SYSCALL_TABLE_HOOK is not set\nCONFIG_CC_STACKPROTECTOR_NONE=y\nCONFIG_LTO_NONE=y\n# CONFIG_WERROR is not set\n' >> $CFG
-          tail -n 12 $CFG
+          tail -n 10 $CFG
 
-      - name: Neutralize -Werror (vendor tree is GCC-only)
+      - name: Neutralize -Werror
         working-directory: kernel
         run: |
-          set -e
-          echo "Scanning for hardcoded -Werror in Makefile/Kbuild files..."
+          set -euo pipefail
           mapfile -t files < <(grep -rl --include='Makefile' --include='Kbuild' -- '-Werror' . || true)
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "No hardcoded -Werror found."
-          else
-            for f in "${files[@]}"; do
-              sed -i 's/-Werror/-Wno-error/g' "$f"
-              echo "patched: $f"
-            done
-          fi
-          echo "Verification (should print clean):"
-          grep -rn --include='Makefile' --include='Kbuild' -- '-Werror' . || echo "clean"
+          for f in "${files[@]:-}"; do
+            [ -n "$f" ] && sed -i 's/-Werror/-Wno-error/g' "$f" && echo "patched: $f"
+          done
+          echo "remaining:"; grep -rn --include='Makefile' --include='Kbuild' -- '-Werror' . || echo clean
 
       - name: Configure kernel
         run: |
+          set -euo pipefail
           cd kernel
-          CC="clang-17 --target=aarch64-linux-gnu -B/usr/bin/aarch64-linux-gnu- -Wno-unknown-warning-option -Wno-unused-command-line-argument"
-          make ARCH=arm64 O=$PWD/out CC="$CC" CROSS_COMPILE=aarch64-linux-gnu- \
-            KCFLAGS="-Wno-error -Wno-unused-but-set-variable -Wno-unused-variable -Wno-unknown-warning-option -Wno-unused-command-line-argument" \
-            pissarro_user_defconfig
-          grep -E 'CONFIG_KSU|CONFIG_CC_STACKPROTECTOR|CONFIG_LTO|CONFIG_WERROR' out/.config || true
+          make ARCH=arm64 O="$PWD/out" CROSS_COMPILE=aarch64-linux-gnu- pissarro_user_defconfig
+          grep -E 'CONFIG_KSU|CONFIG_CC_STACKPROTECTOR|CONFIG_LTO|CONFIG_WERROR' out/.config
 
       - name: Build kernel
         run: |
+          set -euo pipefail
           cd kernel
-          CC="clang-17 --target=aarch64-linux-gnu -B/usr/bin/aarch64-linux-gnu- -Wno-unknown-warning-option -Wno-unused-command-line-argument"
-          MAKEARGS="ARCH=arm64 O=$PWD/out CC=$CC CROSS_COMPILE=aarch64-linux-gnu- \
-            KCFLAGS=-Wno-error\ -Wno-unused-but-set-variable\ -Wno-unused-variable\ -Wno-unknown-warning-option\ -Wno-unused-command-line-argument"
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export KCFLAGS="-Wno-error -Wno-unused-but-set-variable -Wno-unused-variable -Wno-format-truncation -Wno-address-of-packed-member -Wno-maybe-uninitialized"
+          echo "KCFLAGS=$KCFLAGS"
           set +e
-          make $MAKEARGS Image.gz-dtb -j$(nproc) 2>&1 | tail -n 120
-          RC=${PIPESTATUS[0]}
+          make O="$PWD/out" -j"$(nproc)" Image.gz-dtb > build.log 2>&1
+          RC=$?
           set -e
           if [ $RC -ne 0 ]; then
-            echo "Image.gz-dtb failed, trying Image.gz"
-            make $MAKEARGS Image.gz -j$(nproc) 2>&1 | tail -n 120
+            echo "=== last 60 lines of build.log ==="
+            tail -n 60 build.log
+            echo "=== error lines ==="
+            grep -nE 'error:|Error [0-9]' build.log | tail -n 40 || true
+            exit 1
           fi
+          echo "=== build OK ==="
+          tail -n 15 build.log
+          ls -lh out/arch/arm64/boot/
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: kernel/build.log
+          if-no-files-found: ignore
 
       - name: Verify KSU built
         run: |
+          set -euo pipefail
           cd kernel
           grep -E 'CONFIG_KSU|CONFIG_CC_STACKPROTECTOR' out/.config
-          grep -E 'ksu_' out/System.map | head -20 || true
+          grep -E 'ksu_' out/System.map | head -10
 
       - name: Package AnyKernel3
         run: |
+          set -euo pipefail
           cd kernel
           if [ -f out/arch/arm64/boot/Image.gz-dtb ]; then IMG=out/arch/arm64/boot/Image.gz-dtb; NAME=Image.gz-dtb
           elif [ -f out/arch/arm64/boot/Image.gz ]; then IMG=out/arch/arm64/boot/Image.gz; NAME=Image.gz
-          else IMG=out/arch/arm64/boot/Image; NAME=Image; fi
+          elif [ -f out/arch/arm64/boot/Image ]; then IMG=out/arch/arm64/boot/Image; NAME=Image
+          else echo "NO KERNEL IMAGE FOUND"; ls -R out/arch/arm64/boot || true; exit 1; fi
           echo "Using $IMG as $NAME"
           git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ../anykernel
           cd ../anykernel
@@ -166,7 +170,7 @@ jobs:
           sed -i 's/^device.name3=.*/device.name3=/' anykernel.sh
           sed -i 's/^device.name4=.*/device.name4=/' anykernel.sh
           sed -i 's/^kernel.string=.*/kernel.string=KernelSU-Next v3.4.0-legacy (pissarro)/' anykernel.sh
-          cp ../kernel/$IMG ./$NAME
+          cp "../kernel/$IMG" "./$NAME"
           zip -r9 ../pissarro-anykernel3.zip . -x ".git/*" "*.git*" "README*" >/dev/null
           ls -lh ../pissarro-anykernel3.zip
 
