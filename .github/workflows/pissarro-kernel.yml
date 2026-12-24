@@ -19,7 +19,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential bc bison flex libssl-dev libelf-dev python3 zip unzip git curl gcc-aarch64-linux-gnu
           sudo apt-get install -y -qq clang-17 || sudo apt-get install -y -qq clang
-          if command -v clang-17 >/dev/null 2>&1; then echo "CC=clang-17" >> $GITHUB_ENV; else echo "CC=clang" >> $GITHUB_ENV; fi
+          if command -v clang-17 >/dev/null 2>&1; then
+            CC=clang-17
+          else
+            CC=clang
+          fi
+          echo "CC=$CC" >> $GITHUB_ENV
           $CC --version | head -1
 
       - name: Clone kernel source
@@ -37,18 +42,18 @@ jobs:
           cd kernel
           grep -q 'kernelsu/kernel/' drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/kernel/' >> drivers/Makefile
           python3 - <<'PY'
-import pathlib
-p = pathlib.Path('drivers/Kconfig')
-s = p.read_text()
-if 'kernelsu/kernel/Kconfig' not in s:
-    lines = s.splitlines()
-    idx = max(i for i, l in enumerate(lines) if l.strip() == 'endmenu')
-    lines.insert(idx, 'source "drivers/kernelsu/kernel/Kconfig"')
-    p.write_text('\n'.join(lines) + '\n')
-    print('Kconfig sourced')
-else:
-    print('Kconfig already sourced')
-PY
+          import pathlib
+          p = pathlib.Path('drivers/Kconfig')
+          s = p.read_text()
+          if 'kernelsu/kernel/Kconfig' not in s:
+              lines = s.splitlines()
+              idx = max(i for i, l in enumerate(lines) if l.strip() == 'endmenu')
+              lines.insert(idx, 'source "drivers/kernelsu/kernel/Kconfig"')
+              p.write_text('\n'.join(lines) + '\n')
+              print('Kconfig sourced')
+          else:
+              print('Kconfig already sourced')
+          PY
 
       - name: Patch defconfig
         run: |
@@ -67,77 +72,70 @@ PY
         run: |
           cd kernel
           python3 - <<'PY'
-import pathlib, re
+          import pathlib, re
 
-ksu_root = pathlib.Path("drivers/kernelsu/kernel")
-src = "\n".join(p.read_text(errors="ignore") for p in ksu_root.rglob("*.[ch]"))
+          ksu_root = pathlib.Path("drivers/kernelsu/kernel")
+          src = "\n".join(p.read_text(errors="ignore") for p in ksu_root.rglob("*.[ch]"))
 
-def has(sym):
-    return re.search(r'\b' + sym + r'\s*\(', src) is not None
+          def has(sym):
+              return re.search(r'\b' + sym + r'\s*\(', src) is not None
 
-def get_proto(sym):
-    m = re.search(r'\b' + sym + r'\s*\(([^;{)]*)\)', src)
-    return m.group(1).strip() if m else None
+          def get_proto(sym):
+              m = re.search(r'\b' + sym + r'\s*\(([^;{)]*)\)', src)
+              return m.group(1).strip() if m else None
 
-def patch(path, regex, code, tag):
-    p = pathlib.Path(path)
-    s = p.read_text()
-    if tag in s:
-        print("skip", tag)
-        return
-    m = re.search(regex, s)
-    if not m:
-        print("!! anchor not found:", path, tag)
-        return
-    pos = m.end()
-    s = s[:pos] + "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n" + code + "\n#endif\n" + s[pos:]
-    p.write_text(s)
-    print("patched", path, tag)
+          def patch(path, regex, code, tag):
+              p = pathlib.Path(path)
+              s = p.read_text()
+              if tag in s:
+                  print("skip", tag)
+                  return
+              m = re.search(regex, s)
+              if not m:
+                  print("!! anchor not found:", path, tag)
+                  return
+              pos = m.end()
+              s = s[:pos] + "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n" + code + "\n#endif\n" + s[pos:]
+              p.write_text(s)
+              print("patched", path, tag)
 
-# fs/exec.c : ksud detection + sucompat (if present)
-code = "\textern int ksu_handle_execve_ksud(const char __user *, const char __user *const __user *);\n\tksu_handle_execve_ksud((const char __user *)filename->name, argv.ptr.native);"
-if has("ksu_handle_execveat_sucompat"):
-    proto = get_proto("ksu_handle_execveat_sucompat")
-    print("sucompat proto:", proto)
-    code += "\n\textern int ksu_handle_execveat_sucompat(" + proto + ");\n\tksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);"
-patch("fs/exec.c", r'static\s+int\s+do_execveat_common\s*\([^;{]*\)\s*\{', code, "ksu_handle_execve_ksud")
+          code = "\textern int ksu_handle_execve_ksud(const char __user *, const char __user *const __user *);\n\tksu_handle_execve_ksud((const char __user *)filename->name, argv.ptr.native);"
+          if has("ksu_handle_execveat_sucompat"):
+              proto = get_proto("ksu_handle_execveat_sucompat")
+              print("sucompat proto:", proto)
+              code += "\n\textern int ksu_handle_execveat_sucompat(" + proto + ");\n\tksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);"
+          patch("fs/exec.c", r'static\s+int\s+do_execveat_common\s*\([^;{]*\)\s*\{', code, "ksu_handle_execve_ksud")
 
-# fs/open.c : faccessat (if present)
-if has("ksu_handle_faccessat"):
-    proto = get_proto("ksu_handle_faccessat")
-    print("faccessat proto:", proto)
-    code = "\textern int ksu_handle_faccessat(" + proto + ");\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);"
-    patch("fs/open.c", r'int\s+do_faccessat\s*\([^;{]*\)\s*\{', code, "ksu_handle_faccessat")
+          if has("ksu_handle_faccessat"):
+              proto = get_proto("ksu_handle_faccessat")
+              print("faccessat proto:", proto)
+              code = "\textern int ksu_handle_faccessat(" + proto + ");\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);"
+              patch("fs/open.c", r'int\s+do_faccessat\s*\([^;{]*\)\s*\{', code, "ksu_handle_faccessat")
 
-# fs/read_write.c : init.rc read proxy
-code = "\t{\n\t\textern bool ksu_vfs_read_hook;\n\t\textern int ksu_handle_vfs_read(struct file **, char __user **, size_t *, loff_t **);\n\t\tif (unlikely(ksu_vfs_read_hook))\n\t\t\tksu_handle_vfs_read(&file, &buf, &count, &pos);\n\t}"
-patch("fs/read_write.c", r'ssize_t\s+vfs_read\s*\([^;{]*\)\s*\{', code, "ksu_handle_vfs_read")
+          code = "\t{\n\t\textern bool ksu_vfs_read_hook;\n\t\textern int ksu_handle_vfs_read(struct file **, char __user **, size_t *, loff_t **);\n\t\tif (unlikely(ksu_vfs_read_hook))\n\t\t\tksu_handle_vfs_read(&file, &buf, &count, &pos);\n\t}"
+          patch("fs/read_write.c", r'ssize_t\s+vfs_read\s*\([^;{]*\)\s*\{', code, "ksu_handle_vfs_read")
 
-# fs/stat.c : init.rc size spoof
-code = "\t{\n\t\textern void ksu_handle_newfstat_ret(unsigned int *, struct stat __user **);\n\t\tksu_handle_newfstat_ret(&fd, &statbuf);\n\t}"
-patch("fs/stat.c", r'SYSCALL_DEFINE2\(newfstat,[^)]*\)\s*\{', code, "ksu_handle_newfstat_ret")
+          code = "\t{\n\t\textern void ksu_handle_newfstat_ret(unsigned int *, struct stat __user **);\n\t\tksu_handle_newfstat_ret(&fd, &statbuf);\n\t}"
+          patch("fs/stat.c", r'SYSCALL_DEFINE2\(newfstat,[^)]*\)\s*\{', code, "ksu_handle_newfstat_ret")
 
-# drivers/input/input.c : safe mode volume-down
-code = "\t{\n\t\textern bool ksu_input_hook;\n\t\textern int ksu_handle_input_handle_event(unsigned int *, unsigned int *, int *);\n\t\tif (unlikely(ksu_input_hook))\n\t\t\tksu_handle_input_handle_event(&type, &code, &value);\n\t}"
-patch("drivers/input/input.c", r'void\s+input_event\s*\([^;{]*\)\s*\{', code, "ksu_handle_input_handle_event")
+          code = "\t{\n\t\textern bool ksu_input_hook;\n\t\textern int ksu_handle_input_handle_event(unsigned int *, unsigned int *, int *);\n\t\tif (unlikely(ksu_input_hook))\n\t\t\tksu_handle_input_handle_event(&type, &code, &value);\n\t}"
+          patch("drivers/input/input.c", r'void\s+input_event\s*\([^;{]*\)\s*\{', code, "ksu_handle_input_handle_event")
 
-# kernel/reboot.c : supercall
-if has("ksu_handle_sys_reboot"):
-    proto = get_proto("ksu_handle_sys_reboot")
-    print("reboot proto:", proto)
-    arg = "&arg" if "**" in proto else "arg"
-    code = "\textern int ksu_handle_sys_reboot(" + proto + ");\n\tksu_handle_sys_reboot(magic1, magic2, cmd, " + arg + ");"
-    patch("kernel/reboot.c", r'SYSCALL_DEFINE4\(reboot,[^)]*\)\s*\{', code, "ksu_handle_sys_reboot")
+          if has("ksu_handle_sys_reboot"):
+              proto = get_proto("ksu_handle_sys_reboot")
+              print("reboot proto:", proto)
+              arg = "&arg" if "**" in proto else "arg"
+              code = "\textern int ksu_handle_sys_reboot(" + proto + ");\n\tksu_handle_sys_reboot(magic1, magic2, cmd, " + arg + ");"
+              patch("kernel/reboot.c", r'SYSCALL_DEFINE4\(reboot,[^)]*\)\s*\{', code, "ksu_handle_sys_reboot")
 
-# kernel/sys.c : prctl supercall (newer KSU path)
-if has("ksu_handle_prctl"):
-    proto = get_proto("ksu_handle_prctl")
-    print("prctl proto:", proto)
-    code = "\textern int ksu_handle_prctl(" + proto + ");\n\tksu_handle_prctl(option, arg2, arg3, arg4, arg5);"
-    patch("kernel/sys.c", r'SYSCALL_DEFINE5\(prctl,[^)]*\)\s*\{', code, "ksu_handle_prctl")
+          if has("ksu_handle_prctl"):
+              proto = get_proto("ksu_handle_prctl")
+              print("prctl proto:", proto)
+              code = "\textern int ksu_handle_prctl(" + proto + ");\n\tksu_handle_prctl(option, arg2, arg3, arg4, arg5);"
+              patch("kernel/sys.c", r'SYSCALL_DEFINE5\(prctl,[^)]*\)\s*\{', code, "ksu_handle_prctl")
 
-print("hooks done")
-PY
+          print("hooks done")
+          PY
 
       - name: Demote warnings
         run: |
