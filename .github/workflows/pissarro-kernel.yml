@@ -1,0 +1,133 @@
+name: Build pissarro kernel KSU-Next
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Clone Xiaomi kernel source
+        run: |
+          git clone --depth=1 -b pissarro-s-oss https://github.com/MiCode/Xiaomi_Kernel_OpenSource kernel
+          echo "=== defconfigs ==="
+          ls kernel/arch/arm64/configs | grep -i pissarro || true
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates curl cpio flex \
+            gcc-aarch64-linux-gnu gcc-arm-none-eabi \
+            clang-17 lld-17 llvm-17 \
+            libelf-dev libssl-dev liblz4-tool libxml2 libxml2-utils \
+            pngcrush python3 python-is-python3 rsync unzip zip zlib1g-dev
+          sudo ln -sf /usr/bin/clang-17 /usr/bin/clang
+          sudo ln -sf /usr/bin/ld.lld-17 /usr/bin/ld.lld
+          sudo ln -sf /usr/bin/llvm-ar-17 /usr/bin/llvm-ar
+          sudo ln -sf /usr/bin/llvm-nm-17 /usr/bin/llvm-nm
+          sudo ln -sf /usr/bin/llvm-objcopy-17 /usr/bin/llvm-objcopy
+          sudo ln -sf /usr/bin/llvm-objdump-17 /usr/bin/llvm-objdump
+          sudo ln -sf /usr/bin/llvm-strip-17 /usr/bin/llvm-strip
+          sudo ln -sf /usr/bin/llvm-readelf-17 /usr/bin/llvm-readelf
+
+      - name: Integrate KernelSU-Next v3.4.0-legacy
+        run: |
+          cd kernel
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s v3.4.0-legacy
+          ls -la drivers/kernelsu
+
+      - name: Add KernelSU manual hooks (4.14)
+        run: |
+          cd kernel
+          python3 - <<'PYEOF'
+          def patch_func(path, marker, symbol, decl, call):
+              s = open(path).read()
+              if symbol in s:
+                  print(path, 'already patched'); return True
+              i = s.find(marker)
+              if i == -1:
+                  print(path, 'MARKER NOT FOUND:', marker); return False
+              line_start = s.rfind('\n', 0, i) + 1
+              s = s[:line_start] + '\n#ifdef CONFIG_KSU\n' + decl + '\n#endif\n' + s[line_start:]
+              i = s.find(marker)
+              j = s.find('{', i)
+              if j == -1:
+                  print(path, 'BRACE NOT FOUND'); return False
+              s = s[:j+1] + '\n#ifdef CONFIG_KSU\n\t' + call + '\n#endif\n' + s[j+1:]
+              open(path, 'w').write(s)
+              print(path, 'patched'); return True
+
+          patch_func('kernel/reboot.c', 'SYSCALL_DEFINE4(reboot, int, magic1', 'ksu_handle_sys_reboot',
+                     'extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);',
+                     'ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);')
+          patch_func('fs/exec.c', 'static int do_execveat_common(int fd, struct filename *filename,', 'ksu_handle_execveat',
+                     'extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);',
+                     'ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);')
+
+          ok = patch_func('fs/open.c', 'long do_faccessat(', 'ksu_handle_faccessat',
+                          'extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);',
+                          'ksu_handle_faccessat(&dfd, &filename, &mode, NULL);')
+          if not ok:
+              patch_func('fs/open.c', 'SYSCALL_DEFINE3(faccessat, int, dfd', 'ksu_handle_faccessat',
+                         'extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);',
+                         'ksu_handle_faccessat(&dfd, &filename, &mode, NULL);')
+
+          ok = patch_func('fs/stat.c', 'int vfs_statx(int dfd, const char __user *filename, int flags,', 'ksu_handle_stat',
+                          'extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);',
+                          'ksu_handle_stat(&dfd, &filename, &flags);')
+          if not ok:
+              patch_func('fs/stat.c', 'int vfs_fstatat(int dfd, const char __user *filename,', 'ksu_handle_stat',
+                         'extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);',
+                         'ksu_handle_stat(&dfd, &filename, &flag);')
+
+          patch_func('fs/read_write.c', 'ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)', 'ksu_handle_vfs_read',
+                     'extern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr, size_t *count_ptr, loff_t **pos);',
+                     'ksu_handle_vfs_read(&file, &buf, &count, &pos);')
+          patch_func('drivers/input/input.c', 'static void input_handle_event(struct input_dev *dev,', 'ksu_handle_input_handle_event',
+                     'extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);',
+                     'ksu_handle_input_handle_event(&type, &code, &value);')
+          PYEOF
+          grep -n "ksu_handle" kernel/reboot.c fs/exec.c fs/open.c fs/stat.c fs/read_write.c drivers/input/input.c
+
+      - name: Enable KernelSU in defconfig
+        run: |
+          cd kernel
+          DEFCONFIG=$(ls arch/arm64/configs | grep -i pissarro | grep -v -E 'debug|userdebug|factory' | head -1)
+          echo "Using defconfig: $DEFCONFIG"
+          printf '\n# KernelSU-Next\nCONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\n' >> arch/arm64/configs/$DEFCONFIG
+
+      - name: Build kernel
+        run: |
+          cd kernel
+          export ARCH=arm64 SUBARCH=arm64 CC=clang
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CROSS_COMPILE_COMPAT=arm-none-eabi-
+          DEFCONFIG=$(ls arch/arm64/configs | grep -i pissarro | grep -v -E 'debug|userdebug|factory' | head -1)
+          make O=out $DEFCONFIG
+          make O=out -j$(nproc)
+
+      - name: Verify KSU
+        run: |
+          cd kernel
+          grep -E "CONFIG_KSU" out/.config || true
+          grep -iE "ksu_" out/System.map | head -20 || true
+
+      - name: Package AnyKernel3 zip
+        run: |
+          cd kernel
+          curl -L -o ak3.zip https://codeload.github.com/Molyuu/AnyKernel3/zip/refs/heads/main
+          unzip -o ak3.zip
+          cp out/arch/arm64/boot/Image AnyKernel3-main/
+          [ -f out/arch/arm64/boot/dtb ] && cp out/arch/arm64/boot/dtb AnyKernel3-main/
+          [ -f out/arch/arm64/boot/dtbo.img ] && cp out/arch/arm64/boot/dtbo.img AnyKernel3-main/
+          cd AnyKernel3-main && zip -r ../anykernel3.zip *
+          ls -la ../anykernel3.zip
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: pissarro-anykernel3
+          path: kernel/AnyKernel3-main/anykernel3.zip
